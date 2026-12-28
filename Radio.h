@@ -9,7 +9,7 @@ namespace fm
 {
 constexpr int kStations = 8;
 constexpr float kPi = 3.14159265358979f;
-constexpr float kSpacingHz = 600000.0f, kDeviationHz = 75000.0f;
+constexpr float kSpacingHz = 140000.0f, kDeviationHz = 75000.0f;
 
 inline float stationPosition (int i) { return (i + 0.5f) / kStations; }
 inline int nearestStation (float dial) { return std::clamp ((int) (dial * kStations), 0, kStations - 1); }
@@ -54,8 +54,10 @@ public:
     void prepare (double sampleRate)
     {
         const auto keep = voicing;
+        const float fade[] = { fadeDb[0], fadeDb[1], fadeDb[2], fadeDb[3] };
         *this = Engine();
         voicing = keep;
+        std::copy (fade, fade + 4, fadeDb);
         sr = (float) sampleRate;
         over = std::max (2, (int) std::lround (384000.0 / sampleRate));
         hi = sr * over;
@@ -83,6 +85,21 @@ public:
     // antenna, volume, wear and distance are all 0..1. Returns the microphone signal (mono).
     float process (const Source (&src)[2], float antenna, float volume, float wear, float distance)
     {
+        // Tuning response: how much of each carrier gets through, by distance from the needle.
+        // Full strength only very close to a station, then a long, gradual fade.
+        float pass[2] = {};
+        for (int k = 0; k < 2; ++k)
+        {
+            const float d = std::abs (src[k].hz) / kSpacingHz; // in station spacings
+            const float at[] = { 0.01f, 0.035f, 0.14f, 0.28f, 0.44f, 0.75f };
+            const float db[] = { 0.0f, fadeDb[0], fadeDb[1], fadeDb[2], fadeDb[3], -80.0f };
+            float v = d <= at[0] ? 0.0f : db[5];
+            for (int j = 0; j < 5; ++j)
+                if (d > at[j] && d <= at[j + 1])
+                    v = db[j] + (db[j + 1] - db[j]) * (d - at[j]) / (at[j + 1] - at[j]);
+            pass[k] = std::pow (10.0f, v / 20.0f);
+        }
+
         // Transmitters: pre-emphasis and the broadcaster's limiter.
         float nowL[2] = {}, nowR[2] = {};
         for (int k = 0; k < 2; ++k)
@@ -106,6 +123,10 @@ public:
             nowL[k] = std::clamp (nowL[k] * lift, -1.0f, 1.0f);
             nowR[k] = std::clamp (nowR[k] * lift, -1.0f, 1.0f);
         }
+
+        // Signal meter for the nearest station, falling evenly across the whole fade.
+        const float quality = src[0].present
+            ? std::clamp ((0.44f - std::abs (src[0].hz) / kSpacingHz) / 0.405f, 0.0f, 1.0f) : 0.0f;
 
         const float received = 0.12f + 0.88f * antenna * antenna;
         const float gain = 4.0f * volume * volume * voicing.drive;
@@ -133,8 +154,8 @@ public:
                 float& ph = phaseRf[s.index];
                 ph += 2.0f * kPi * (s.hz + kDeviationHz * mpx) / hi;
                 ph -= 2.0f * kPi * std::floor (ph / (2.0f * kPi));
-                i += received * window * std::cos (ph);
-                q += received * window * std::sin (ph);
+                i += received * pass[k] * window * std::cos (ph);
+                q += received * pass[k] * window * std::sin (ph);
             }
 
             // Tuner: IF filter, then limiter and discriminator.
@@ -146,8 +167,6 @@ public:
 
             // Weak-signal circuit, as in analog tuners: with little carrier it softens
             // the treble and turns the hiss down.
-            carrier += (i * i + q * q - carrier) * 200.0f / hi;
-            const float quality = std::clamp ((carrier - 0.004f) / 0.06f, 0.0f, 1.0f);
             hiCut += (quality + (1.0f - quality) * 2.0f * kPi * 3000.0f / hi) * (deemph - hiCut);
 
             // Amplifier: coupling capacitor, then a supply rail that soft-clips.
@@ -231,10 +250,11 @@ private:
     int over = 9, pos = 0;
     uint32_t seed = 0x9e3779b9u;
     float phaseRf[kStations] = {}, lastL[kStations] = {}, lastR[kStations] = {}, preL[kStations] = {}, preR[kStations] = {};
-    float carrier = 0.0f, hiCut = 0.0f;
+    float hiCut = 0.0f;
     float roomDamp[3] = {}, gap[kSize] = {}, air[kSize] = {};
     Biquad ifI[3], ifQ[3], audioLp[4], decimate[4], coupling, mode[3], scoop, coneTop, holes, shell, cabinet;
 public:
     Voicing voicing;
+    float fadeDb[4] = { -15, -22, -28, -36 };
 };
 }
